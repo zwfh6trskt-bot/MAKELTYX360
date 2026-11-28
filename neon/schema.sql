@@ -167,3 +167,56 @@ grant select on public.order_status_history to authenticated;
 grant execute on function public.shop_status(), public.orders_today_count(),
   public.place_order(text, text, text, jsonb) to anonymous, authenticated;
 grant execute on function public.is_admin() to authenticated;
+
+-- ---------- Administration sans cookies (Safari / iPhone) ---------------
+-- Le site garde le jeton de session renvoyé par Neon Auth à la connexion et l'envoie
+-- à ces fonctions. Aucune dépendance aux cookies tiers, bloqués par Safari.
+create or replace function public.admin_token_ok(p_token text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce(length(p_token) >= 20, false) and exists (
+    select 1 from neon_auth.session s
+      join neon_auth."user" u on u.id = s."userId"
+      join public.admins a on a.email = lower(u.email)
+    where s.token = p_token and s."expiresAt" > now());
+$$;
+
+create or replace function public.admin_check(p_token text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select public.admin_token_ok(p_token);
+$$;
+
+create or replace function public.admin_orders(p_token text) returns json
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.admin_token_ok(p_token) then raise exception 'NOT_ADMIN'; end if;
+  return coalesce((select json_agg(x order by x.created_at desc) from (
+    select o.*, coalesce((select json_agg(i order by i.id) from public.order_items i where i.order_id = o.id), '[]'::json) as order_items
+    from public.orders o) x), '[]'::json);
+end $$;
+
+create or replace function public.admin_set_status(p_token text, p_id uuid, p_status text) returns boolean
+language plpgsql volatile security definer set search_path = public as $$
+declare n int;
+begin
+  if not public.admin_token_ok(p_token) then raise exception 'NOT_ADMIN'; end if;
+  update public.orders set status = p_status where id = p_id;
+  get diagnostics n = row_count;
+  return n > 0;
+end $$;
+
+create or replace function public.admin_history(p_token text, p_id uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.admin_token_ok(p_token) then raise exception 'NOT_ADMIN'; end if;
+  return coalesce((select json_agg(h order by h.changed_at) from public.order_status_history h where h.order_id = p_id), '[]'::json);
+end $$;
+
+create or replace function public.admin_logout(p_token text) returns void
+language sql volatile security definer set search_path = public as $$
+  delete from neon_auth.session where token = p_token and length(p_token) >= 20;
+$$;
+
+revoke all on function public.admin_token_ok(text) from public, anonymous, authenticated;
+grant execute on function public.admin_check(text), public.admin_orders(text),
+  public.admin_set_status(text, uuid, text), public.admin_history(text, uuid),
+  public.admin_logout(text) to anonymous, authenticated;
